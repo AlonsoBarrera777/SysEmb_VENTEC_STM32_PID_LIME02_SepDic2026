@@ -1,0 +1,1281 @@
+#include "stm32f407g.h"
+#include <stdint.h>
+
+/* ============================================================================
+   VENTEC 2.0 - FIRMWARE FINAL INTEGRADO (CONTROL POR POSICION Y LIMITES)
+   STM32F407G-DISC1 | STM32CubeIDE | Biblioteca del profesor sin modificar
+
+   SENSORES:
+     DHT11 DATA       PB13 (P1-33)
+     FC-37 AO         PA1  (P1-11), ADC1_IN1
+
+   FINALES DE CARRERA (contacto NO a GND, activos en LOW):
+     PB12 (P1-36) = FIN DE CIERRE: confirma ventana cerrada y bloquea seguir cerrando.
+     PE6  (P2-9)  = FIN DE APERTURA: confirma ventana abierta y bloquea seguir abriendo.
+     IMPORTANTE: un final NO ordena invertir automaticamente. Solo detiene/bloquea
+     el movimiento hacia ese extremo. La temperatura, lluvia o botones deciden
+     la direccion. El movimiento en sentido contrario SI esta permitido.
+
+   BOTONES (NO entre GPIO y GND, activos en LOW):
+     ABRIR PE2 (P2-13); CERRAR PE4 (P2-11).
+     Una pulsacion ordena movimiento manual hasta el final correspondiente.
+     Ambos botones juntos = paro manual enclavado; nueva pulsacion individual rearma.
+
+   MOTOR - L298N CANAL B (canal A aislado por anomalia previa):
+     ENB PB0 (P1-22), jumper ENB retirado; IN3 PD1 (P2-31); IN4 PD2 (P2-32).
+     Motor en OUT3/OUT4. Habilitacion digital ENB (sin PWM en esta version).
+
+   VENTILADOR 12 V - MOSFET existente:
+     Gate PE9 (P1-25), TIM1_CH1 AF1, PWM 1 kHz.
+
+   LCD 16x2 PCF8574:
+     SCL PA8 (P2-41), SDA PC9 (P2-44), I2C3 50 kHz, direccion escaneada.
+     Por la limitacion observada, SOLO se escriben las primeras 8 celdas de la
+     fila superior y las primeras 9 de la inferior.
+
+   UART2: PA2 TX -> RX USB-TTL; PA3 RX opcional; 9600 8N1.
+
+   CONTROL AUTOMATICO:
+     Lluvia detectada -> cerrar (prioridad sobre temperatura y apertura manual).
+     T >= 27 C -> abrir; T <= 25 C -> cerrar; entre 25 y 27 C conserva demanda.
+     FC-37 <=100 ADC se normaliza a 0/seco; 101..900 seco; 901..1299 conserva
+     estado previo; >=1300 lluvia; >4050 lectura saturada/falla y cierre preventivo.
+
+   CONTROL DE LIMITES:
+     PB12 activo: motor nunca sigue en direccion CERRAR; puede ABRIR.
+     PE6 activo: motor nunca sigue en direccion ABRIR; puede CERRAR.
+     La interrupcion EXTI deshabilita ENB inmediatamente si el motor va hacia
+     el limite alcanzado. NO cambia la direccion ni inicia el sentido opuesto.
+     La orden de movimiento se mantiene detenida en el extremo hasta que una
+     demanda valida solicite alejarse de ese extremo.
+
+   SEGURIDAD:
+     Ambos finales activos -> paro enclavado hasta RESET.
+     Timeout de movimiento -> paro enclavado hasta RESET.
+     PID y ganancias del ventilador son iniciales y requieren ajuste experimental.
+   ============================================================================ */
+
+/* ------------------------- PARAMETROS EDITABLES ------------------------- */
+#define CPU_CLOCK_HZ              16000000UL
+#define TEMP_OPEN_C               27.0f
+#define TEMP_CLOSE_C              25.0f
+#define FAN_SETPOINT_C            26.0f
+
+/* Ganancias iniciales, NO calibradas. Ajustar con datos de la planta térmica. */
+#define PID_KP                    18.0f
+#define PID_KI                    0.05f
+#define PID_KD                    0.50f
+#define FAN_MIN_START_DUTY        35U
+#define FAN_MAX_DUTY              100U
+
+#define RAIN_ZERO_NOISE_MAX       100U  /* 0..100 ADC se interpreta como seco/cero */
+#define RAIN_DRY_THRESHOLD        900U  /* por debajo: seco */
+#define RAIN_WET_THRESHOLD        1300U /* solo por encima: lluvia */
+#define RAIN_ADC_MAX_VALID        4050U /* saturación/falla de lectura */
+
+#define DHT_PERIOD_MS             2000UL
+#define ADC_PERIOD_MS             250UL
+#define LCD_PAGE_PERIOD_MS        1800UL
+#define UART_REPORT_PERIOD_MS    2000UL
+#define MOTOR_TIMEOUT_MS         60000UL /* 60 s: permite completar el recorrido; proteccion si no llega al FC */
+#define BUTTON_POLL_MS              2UL
+
+#define PB12_MASK                 (1UL << 12)
+#define PE6_MASK                  (1UL << 6)
+#define PE2_MASK                  (1UL << 2)
+#define PE4_MASK                  (1UL << 4)
+#define DHT_MASK                  (1UL << 13)
+
+/* ------------------------- REGISTROS AUXILIARES ------------------------- */
+#define RCC_CR_REG       (*(volatile uint32_t *)(ADDR_RCC_BASE + 0x00UL))
+#define RCC_CFGR_REG     (*(volatile uint32_t *)(ADDR_RCC_BASE + 0x08UL))
+#define RCC_APB1RSTR_REG (*(volatile uint32_t *)(ADDR_RCC_BASE + 0x20UL))
+
+#define DWT_CTRL_REG     (*(volatile uint32_t *)0xE0001000UL)
+#define DWT_CYCCNT_REG   (*(volatile uint32_t *)0xE0001004UL)
+#define DEMCR_REG        (*(volatile uint32_t *)0xE000EDFCUL)
+#define SCB_CPACR_REG     (*(volatile uint32_t *)0xE000ED88UL)
+
+#define ADC1_SMPR2_REG   (*(volatile uint32_t *)(ADDR_ADC1_BASE + 0x10UL))
+#define GPIOB_IDR_REG    (*(volatile uint32_t *)(ADDR_GPIOB_BASE + GPIO_OFFSET_IDR))
+#define GPIOE_IDR_REG    (*(volatile uint32_t *)(ADDR_GPIOE_BASE + GPIO_OFFSET_IDR))
+#define GPIOA_OTYPER_REG (*(volatile uint32_t *)(ADDR_GPIOA_BASE + 0x04UL))
+#define GPIOC_OTYPER_REG (*(volatile uint32_t *)(ADDR_GPIOC_BASE + 0x04UL))
+#define GPIOA_OSPEEDR_REG (*(volatile uint32_t *)(ADDR_GPIOA_BASE + 0x08UL))
+#define GPIOC_OSPEEDR_REG (*(volatile uint32_t *)(ADDR_GPIOC_BASE + 0x08UL))
+
+/* SYSCFG / EXTI / NVIC para paro por final de carrera mediante interrupcion */
+#define SYSCFG_EXTICR2_REG (*(volatile uint32_t *)0x4001380CUL)
+#define SYSCFG_EXTICR4_REG (*(volatile uint32_t *)0x40013814UL)
+#define EXTI_IMR_REG       (*(volatile uint32_t *)0x40013C00UL)
+#define EXTI_RTSR_REG      (*(volatile uint32_t *)0x40013C08UL)
+#define EXTI_FTSR_REG      (*(volatile uint32_t *)0x40013C0CUL)
+#define EXTI_PR_REG        (*(volatile uint32_t *)0x40013C14UL)
+#define NVIC_ISER0_REG     (*(volatile uint32_t *)0xE000E100UL)
+#define NVIC_ISER1_REG     (*(volatile uint32_t *)0xE000E104UL)
+
+/* I2C3 */
+#define I2C3_BASE_ADDR   0x40005C00UL
+#define I2C3_CR1_REG     (*(volatile uint32_t *)(I2C3_BASE_ADDR + 0x00UL))
+#define I2C3_CR2_REG     (*(volatile uint32_t *)(I2C3_BASE_ADDR + 0x04UL))
+#define I2C3_DR_REG      (*(volatile uint32_t *)(I2C3_BASE_ADDR + 0x10UL))
+#define I2C3_SR1_REG     (*(volatile uint32_t *)(I2C3_BASE_ADDR + 0x14UL))
+#define I2C3_SR2_REG     (*(volatile uint32_t *)(I2C3_BASE_ADDR + 0x18UL))
+#define I2C3_CCR_REG     (*(volatile uint32_t *)(I2C3_BASE_ADDR + 0x1CUL))
+#define I2C3_TRISE_REG   (*(volatile uint32_t *)(I2C3_BASE_ADDR + 0x20UL))
+
+#define I2C_CR1_PE       (1UL << 0)
+#define I2C_CR1_START    (1UL << 8)
+#define I2C_CR1_STOP     (1UL << 9)
+#define I2C_SR1_SB       (1UL << 0)
+#define I2C_SR1_ADDR     (1UL << 1)
+#define I2C_SR1_BTF      (1UL << 2)
+#define I2C_SR1_TXE      (1UL << 7)
+#define I2C_SR1_AF       (1UL << 10)
+#define I2C_SR2_BUSY     (1UL << 1)
+
+/* TIM1: PE9 = TIM1_CH1, AF1 */
+#define TIM1_BASE_ADDR   0x40010000UL
+#define TIM1_CR1_REG     (*(volatile uint32_t *)(TIM1_BASE_ADDR + 0x00UL))
+#define TIM1_EGR_REG     (*(volatile uint32_t *)(TIM1_BASE_ADDR + 0x14UL))
+#define TIM1_CCMR1_REG   (*(volatile uint32_t *)(TIM1_BASE_ADDR + 0x18UL))
+#define TIM1_CCER_REG    (*(volatile uint32_t *)(TIM1_BASE_ADDR + 0x20UL))
+#define TIM1_PSC_REG     (*(volatile uint32_t *)(TIM1_BASE_ADDR + 0x28UL))
+#define TIM1_ARR_REG     (*(volatile uint32_t *)(TIM1_BASE_ADDR + 0x2CUL))
+#define TIM1_CCR1_REG    (*(volatile uint32_t *)(TIM1_BASE_ADDR + 0x34UL))
+#define TIM1_BDTR_REG    (*(volatile uint32_t *)(TIM1_BASE_ADDR + 0x44UL))
+
+/* ------------------------- VARIABLES GLOBALES ------------------------- */
+static uint32_t cycles_per_us = 16UL;
+static uint8_t lcd_address = 0U;
+static uint8_t lcd_found = 0U;
+static uint8_t lcd_write_error = 0U;
+static uint8_t dht_valid = 0U;
+static uint8_t temperature_c = 0U;
+static uint8_t humidity_pct = 0U;
+static uint16_t rain_adc = 0U;
+static uint8_t rain_valid = 0U;
+static uint8_t rain_wet = 0U;
+static uint8_t fan_duty = 0U;
+static float pid_integral = 0.0f;
+static float last_pid_temp = 0.0f;
+static uint8_t last_pid_temp_valid = 0U;
+static uint32_t last_dht_cycles = 0UL;
+static uint32_t last_adc_cycles = 0UL;
+static uint32_t last_lcd_cycles = 0UL;
+static uint32_t last_uart_cycles = 0UL;
+static uint32_t motion_start_cycles = 0UL;
+static uint8_t lcd_page = 0U;
+static uint8_t both_buttons_stop = 0U;
+static uint8_t manual_override_active = 0U;
+static uint8_t manual_override_direction = 0U;
+static uint8_t fan_forced_by_buttons = 0U;
+static uint8_t safety_fault = 0U;
+
+/* Direcciones de motor */
+#define MOTOR_STOP   0U
+#define MOTOR_OPEN   1U
+#define MOTOR_CLOSE  2U
+static volatile uint8_t motor_direction = MOTOR_STOP;
+
+/* Posicion fisica/estado de ventana para LCD y UART. */
+#define WINDOW_UNKNOWN       0U
+#define WINDOW_CLOSED        1U
+#define WINDOW_OPEN          2U
+#define WINDOW_MOVING_OPEN   3U
+#define WINDOW_MOVING_CLOSE  4U
+#define WINDOW_STOPPED       5U
+#define WINDOW_FAULT         6U
+static volatile uint8_t window_position = WINDOW_UNKNOWN;
+static volatile uint8_t endpoint_event = WINDOW_UNKNOWN;
+
+/* Zonas termicas: la demanda solo cambia al cruzar umbrales 25/27 C. */
+#define TEMP_ZONE_UNKNOWN 0U
+#define TEMP_ZONE_COLD    1U
+#define TEMP_ZONE_COMFORT 2U
+#define TEMP_ZONE_HOT     3U
+static uint8_t temperature_zone = TEMP_ZONE_UNKNOWN;
+
+/* Demanda automatica por clima; arranque seguro: cerrar. */
+static uint8_t auto_target = MOTOR_CLOSE;
+
+/* PCF8574, mapeo que produjo caracteres visibles en la prueba */
+#define PCF_RS        (1U << 0)
+#define PCF_EN        (1U << 2)
+#define PCF_BACKLIGHT (1U << 3)
+
+/* Actualiza demanda termica solo al cambiar de zona. Si un movimiento manual
+   esta enclavado, se conserva hasta que una nueva demanda termica por umbral
+   (frio/calor) tome el control. La zona de confort conserva la demanda. */
+static void UpdateAutoTargetFromTemperature(uint8_t temp_c)
+{
+    uint8_t new_zone;
+
+    if (temp_c >= (uint8_t)TEMP_OPEN_C) new_zone = TEMP_ZONE_HOT;
+    else if (temp_c <= (uint8_t)TEMP_CLOSE_C) new_zone = TEMP_ZONE_COLD;
+    else new_zone = TEMP_ZONE_COMFORT;
+
+    if (temperature_zone == TEMP_ZONE_UNKNOWN)
+    {
+        temperature_zone = new_zone;
+        if (new_zone == TEMP_ZONE_HOT) auto_target = MOTOR_OPEN;
+        else if (new_zone == TEMP_ZONE_COLD) auto_target = MOTOR_CLOSE;
+        return;
+    }
+
+    if (new_zone != temperature_zone)
+    {
+        temperature_zone = new_zone;
+        if (new_zone == TEMP_ZONE_HOT)
+        {
+            auto_target = MOTOR_OPEN;
+            manual_override_active = 0U;
+        }
+        else if (new_zone == TEMP_ZONE_COLD)
+        {
+            auto_target = MOTOR_CLOSE;
+            manual_override_active = 0U;
+        }
+        /* En la zona de confort se conserva la demanda anterior. */
+    }
+}
+
+/* ------------------------- FPU Cortex-M4F ------------------------- */
+static void FPU_Enable(void)
+{
+    /* Habilitar acceso completo a CP10 y CP11 antes de cualquier operacion float. */
+    SCB_CPACR_REG |= (0xFUL << 20);
+    __asm volatile ("dsb" ::: "memory");
+    __asm volatile ("isb" ::: "memory");
+}
+
+/* ------------------------- TIEMPO / RELOJ ------------------------- */
+static void Clock_Init_HSI16(void)
+{
+    RCC_CR_REG |= (1UL << 0);
+    while ((RCC_CR_REG & (1UL << 1)) == 0UL) { }
+
+    /* HSI como SYSCLK; AHB, APB1 y APB2 = 16 MHz. */
+    RCC_CFGR_REG &= ~((3UL << 0) | (15UL << 4) | (7UL << 10) | (7UL << 13));
+    while (((RCC_CFGR_REG >> 2) & 3UL) != 0UL) { }
+    cycles_per_us = 16UL;
+}
+
+static void DWT_Init(void)
+{
+    DEMCR_REG |= (1UL << 24);
+    DWT_CYCCNT_REG = 0UL;
+    DWT_CTRL_REG |= 1UL;
+}
+
+static void Delay_us(uint32_t us)
+{
+    uint32_t start = DWT_CYCCNT_REG;
+    uint32_t ticks = us * cycles_per_us;
+    while ((uint32_t)(DWT_CYCCNT_REG - start) < ticks) { }
+}
+
+static void Delay_ms(uint32_t ms)
+{
+    while (ms-- > 0UL) Delay_us(1000UL);
+}
+
+static uint8_t CyclesElapsed(uint32_t now, uint32_t previous, uint32_t interval_ms)
+{
+    return ((uint32_t)(now - previous) >= (interval_ms * cycles_per_us * 1000UL)) ? 1U : 0U;
+}
+
+/* ------------------------- UART2 ------------------------- */
+static void UART2_Init(void)
+{
+    const uint32_t brr = (CPU_CLOCK_HZ + 4800UL) / 9600UL;
+    ADDR_RCC_AHB1ENR->gpioa_en = 1;
+    ADDR_RCC_APB1ENR->usart2en = 1;
+
+    ADDR_GPIOA_MODER->moder2 = 2;
+    ADDR_GPIOA_MODER->moder3 = 2;
+    ADDR_GPIOA_PUPDR->pupdr2 = 0;
+    ADDR_GPIOA_PUPDR->pupdr3 = 0;
+    ADDR_GPIOA_AFRL->AFRL2 = 7;
+    ADDR_GPIOA_AFRL->AFRL3 = 7;
+
+    ADDR_USART2_CR1->UE = 0;
+    ADDR_USART2_BRR->DIV_Mantissa = (brr >> 4) & 0x0FFFUL;
+    ADDR_USART2_BRR->DIV_Fraction = brr & 0x0FUL;
+    ADDR_USART2_CR1->M = 0;
+    ADDR_USART2_CR1->PCE = 0;
+    ADDR_USART2_CR1->OVER8 = 0;
+    ADDR_USART2_CR1->TE = 1;
+    ADDR_USART2_CR1->RE = 0;
+    ADDR_USART2_CR1->UE = 1;
+}
+
+static void UART2_SendChar(char c)
+{
+    while (ADDR_USART2_SR->TXE == 0) { }
+    ADDR_USART2_DR->DR = (uint8_t)c;
+}
+
+static void UART2_SendString(const char *s)
+{
+    while (*s != '\0') UART2_SendChar(*s++);
+}
+
+static void UART2_SendUInt(uint32_t value)
+{
+    char buffer[10];
+    uint8_t count = 0U;
+    if (value == 0UL) { UART2_SendChar('0'); return; }
+    while (value > 0UL && count < (uint8_t)sizeof(buffer))
+    {
+        buffer[count++] = (char)('0' + (value % 10UL));
+        value /= 10UL;
+    }
+    while (count > 0U) UART2_SendChar(buffer[--count]);
+}
+
+/* ------------------------- GPIO ------------------------- */
+static void GPIO_Init(void)
+{
+    ADDR_RCC_AHB1ENR->gpioa_en = 1;
+    ADDR_RCC_AHB1ENR->gpiob_en = 1;
+    ADDR_RCC_AHB1ENR->gpioc_en = 1;
+    ADDR_RCC_AHB1ENR->gpiod_en = 1;
+    ADDR_RCC_AHB1ENR->gpioe_en = 1;
+
+    /* DHT11 PB13: entrada con pull-up interno. */
+    ADDR_GPIOB_MODER->moder13 = 0;
+    ADDR_GPIOB_PUPDR->pupdr13 = 1;
+
+    /* FC-37 PA1: analógico sin pull. */
+    ADDR_GPIOA_MODER->moder1 = 3;
+    ADDR_GPIOA_PUPDR->pupdr1 = 0;
+
+    /* Finales: PB12 cierre y PE6 apertura; activos LOW. */
+    ADDR_GPIOB_MODER->moder12 = 0;
+    ADDR_GPIOB_PUPDR->pupdr12 = 1;
+    ADDR_GPIOE_MODER->moder6 = 0;
+    ADDR_GPIOE_PUPDR->pupdr6 = 1;
+
+    /* Botones PE2 abrir y PE4 cerrar; activos LOW. */
+    ADDR_GPIOE_MODER->moder2 = 0;
+    ADDR_GPIOE_PUPDR->pupdr2 = 1;
+    ADDR_GPIOE_MODER->moder4 = 0;
+    ADDR_GPIOE_PUPDR->pupdr4 = 1;
+
+    /* L298N canal B: PB0=ENB, PD1=IN3, PD2=IN4. */
+    ADDR_GPIOB_MODER->moder0 = 1;
+    ADDR_GPIOB_PUPDR->pupdr0 = 0;
+    ADDR_GPIOB_ODR->odr0 = 0;
+    ADDR_GPIOD_MODER->moder1 = 1;
+    ADDR_GPIOD_MODER->moder2 = 1;
+    ADDR_GPIOD_ODR->odr1 = 0;
+    ADDR_GPIOD_ODR->odr2 = 0;
+
+    /* Habilitar SYSCFG y asociar EXTI6=PE6, EXTI12=PB12. */
+    ADDR_RCC_APB2ENR->syscfg_en = 1;
+    SYSCFG_EXTICR2_REG = (SYSCFG_EXTICR2_REG & ~(0xFUL << 8)) | (4UL << 8);
+    SYSCFG_EXTICR4_REG = (SYSCFG_EXTICR4_REG & ~(0xFUL << 0)) | (1UL << 0);
+
+    /* Interrupcion por flanco descendente: switch NO a GND. */
+    EXTI_IMR_REG |= (PE6_MASK | PB12_MASK);
+    EXTI_RTSR_REG &= ~(PE6_MASK | PB12_MASK);
+    EXTI_FTSR_REG |= (PE6_MASK | PB12_MASK);
+    EXTI_PR_REG = (PE6_MASK | PB12_MASK); /* limpiar pendientes */
+
+    /* EXTI9_5 = IRQ23; EXTI15_10 = IRQ40. */
+    NVIC_ISER0_REG = (1UL << 23);
+    NVIC_ISER1_REG = (1UL << 8);
+}
+
+static uint8_t PB12_Active(void) { return (GPIOB_IDR_REG & PB12_MASK) == 0UL; }
+static uint8_t PE6_Active(void)  { return (GPIOE_IDR_REG & PE6_MASK) == 0UL; }
+static uint8_t PE2_Pressed(void) { return (GPIOE_IDR_REG & PE2_MASK) == 0UL; }
+static uint8_t PE4_Pressed(void) { return (GPIOE_IDR_REG & PE4_MASK) == 0UL; }
+
+/* ------------------------- MOTOR, CANAL B ------------------------- */
+static void Motor_Stop(void)
+{
+    ADDR_GPIOB_ODR->odr0 = 0; /* ENB deshabilitado primero. */
+    ADDR_GPIOD_ODR->odr1 = 0;
+    ADDR_GPIOD_ODR->odr2 = 0;
+    motor_direction = MOTOR_STOP;
+
+    if (PB12_Active()) window_position = WINDOW_CLOSED;
+    else if (PE6_Active()) window_position = WINDOW_OPEN;
+    else if (window_position != WINDOW_FAULT) window_position = WINDOW_STOPPED;
+}
+
+static void Motor_SetDirection(uint8_t direction)
+{
+    uint32_t primask;
+
+    if (direction == MOTOR_STOP) { Motor_Stop(); return; }
+    if (direction == motor_direction) return;
+
+    /* Deshabilitar brevemente interrupciones durante el cambio de IN3/IN4/ENB.
+       Si un final cambia durante esta secuencia, su EXTI queda pendiente y se
+       ejecuta inmediatamente al restaurar PRIMASK. */
+    __asm volatile ("mrs %0, primask" : "=r" (primask));
+    __asm volatile ("cpsid i" ::: "memory");
+
+    ADDR_GPIOB_ODR->odr0 = 0;
+    ADDR_GPIOD_ODR->odr1 = 0;
+    ADDR_GPIOD_ODR->odr2 = 0;
+    Delay_us(50UL);
+
+    if (direction == MOTOR_OPEN)
+    {
+        ADDR_GPIOD_ODR->odr1 = 1; /* IN3=1, IN4=0: abrir */
+        ADDR_GPIOD_ODR->odr2 = 0;
+    }
+    else
+    {
+        ADDR_GPIOD_ODR->odr1 = 0; /* IN3=0, IN4=1: cerrar */
+        ADDR_GPIOD_ODR->odr2 = 1;
+    }
+
+    motor_direction = direction;
+    window_position = (direction == MOTOR_OPEN) ? WINDOW_MOVING_OPEN : WINDOW_MOVING_CLOSE;
+    motion_start_cycles = DWT_CYCCNT_REG;
+
+    /* Comprobar el limite otra vez justo antes de habilitar el puente. */
+    if ((direction == MOTOR_OPEN && PE6_Active()) ||
+        (direction == MOTOR_CLOSE && PB12_Active()))
+    {
+        ADDR_GPIOB_ODR->odr0 = 0;
+        ADDR_GPIOD_ODR->odr1 = 0;
+        ADDR_GPIOD_ODR->odr2 = 0;
+        motor_direction = MOTOR_STOP;
+        window_position = (direction == MOTOR_OPEN) ? WINDOW_OPEN : WINDOW_CLOSED;
+    }
+    else
+    {
+        ADDR_GPIOB_ODR->odr0 = 1; /* ENB alto. */
+    }
+
+    __asm volatile ("msr primask, %0" :: "r" (primask) : "memory");
+}
+
+/* Finales por EXTI: solo PARO al alcanzar el extremo en el sentido de avance.
+   No invierten el giro. La logica automatica/manual decidira un movimiento contrario. */
+void EXTI9_5_IRQHandler(void)
+{
+    if ((EXTI_PR_REG & PE6_MASK) != 0UL)
+    {
+        EXTI_PR_REG = PE6_MASK;
+        if (((GPIOE_IDR_REG & PE6_MASK) == 0UL) && (motor_direction == MOTOR_OPEN))
+        {
+            Motor_Stop();
+            window_position = WINDOW_OPEN;
+            endpoint_event = WINDOW_OPEN;
+        }
+    }
+}
+
+void EXTI15_10_IRQHandler(void)
+{
+    if ((EXTI_PR_REG & PB12_MASK) != 0UL)
+    {
+        EXTI_PR_REG = PB12_MASK;
+        if (((GPIOB_IDR_REG & PB12_MASK) == 0UL) && (motor_direction == MOTOR_CLOSE))
+        {
+            Motor_Stop();
+            window_position = WINDOW_CLOSED;
+            endpoint_event = WINDOW_CLOSED;
+        }
+    }
+}
+
+/* ------------------------- VENTILADOR PWM, TIM1_CH1 PE9 ------------------------- */
+static void FanPWM_Init(void)
+{
+    ADDR_RCC_APB2ENR->tim1_en = 1;
+
+    ADDR_GPIOE_MODER->moder9 = 2;   /* AF */
+    ADDR_GPIOE_PUPDR->pupdr9 = 0;
+    ADDR_GPIOE_AFRH->AFRH9 = 1;     /* AF1 = TIM1_CH1 */
+
+    TIM1_CR1_REG = 0UL;
+    TIM1_PSC_REG = 15UL;            /* 16 MHz / 16 = 1 MHz */
+    TIM1_ARR_REG = 999UL;           /* 1 MHz / 1000 = 1 kHz */
+    TIM1_CCR1_REG = 0UL;
+    TIM1_CCMR1_REG = (6UL << 4) | (1UL << 3); /* PWM mode 1 + preload */
+    TIM1_CCER_REG = (1UL << 0);     /* CC1E */
+    TIM1_BDTR_REG = (1UL << 15);    /* MOE: habilitar salida avanzada */
+    TIM1_EGR_REG = 1UL;             /* Update */
+    TIM1_CR1_REG = (1UL << 7) | 1UL;/* ARPE + CEN */
+}
+
+static void Fan_SetDuty(uint8_t duty)
+{
+    if (duty > 100U) duty = 100U;
+    fan_duty = duty;
+    TIM1_CCR1_REG = (1000UL * (uint32_t)duty) / 100UL;
+}
+
+/* ------------------------- ADC1 / FC-37 PA1 ------------------------- */
+static void ADC1_Init(void)
+{
+    ADDR_RCC_APB2ENR->adc1_en = 1;
+    ADDR_ADC_CCR->adcpre = 1;       /* PCLK2 / 4 = 4 MHz */
+    ADDR_ADC1_CR1->res = 0;         /* 12 bits */
+    ADDR_ADC1_CR1->scan = 0;
+    ADDR_ADC1_SQR1->l = 0;
+    ADDR_ADC1_SQR3->sq1 = 1;        /* Canal 1 = PA1 */
+    ADC1_SMPR2_REG = (ADC1_SMPR2_REG & ~(7UL << 3)) | (7UL << 3); /* 480 ciclos */
+    ADDR_ADC1_CR2->cont = 0;
+    ADDR_ADC1_CR2->align = 0;
+    ADDR_ADC1_CR2->adon = 1;
+    Delay_us(10UL);
+}
+
+static uint16_t ADC1_ReadOnce(void)
+{
+    uint32_t start;
+    /* Leer DR para asegurar que EOC previo esté despejado. */
+    (void)ADDR_ADC1_DR->data;
+    ADDR_ADC1_CR2->swstart = 1;
+    start = DWT_CYCCNT_REG;
+    while (ADDR_ADC1_SR->eoc == 0)
+    {
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > (1000UL * cycles_per_us))
+            return 0U;
+    }
+    return (uint16_t)ADDR_ADC1_DR->data;
+}
+
+static uint16_t FC37_ReadAverage(void)
+{
+    uint32_t sum = 0UL;
+    uint8_t i;
+    for (i = 0U; i < 8U; i++)
+    {
+        sum += ADC1_ReadOnce();
+        Delay_us(50UL);
+    }
+    return (uint16_t)(sum / 8UL);
+}
+
+static void FC37_UpdateClassification(void)
+{
+    /*
+       Los valores pequeños que estamos observando (por ejemplo 0..49 ADC)
+       no significan lluvia: se normalizan a cero y se consideran secos.
+       Esto evita que una salida AO baja provoque RAIN_ERR y cierre forzado.
+    */
+    if (rain_adc <= RAIN_ZERO_NOISE_MAX)
+        rain_adc = 0U;
+
+    /* No se invalida por valores bajos; solo por una lectura alta saturada. */
+    rain_valid = (rain_adc <= RAIN_ADC_MAX_VALID);
+    if (!rain_valid)
+    {
+        rain_wet = 1U; /* Lectura fuera de rango alto: comportamiento seguro. */
+        return;
+    }
+
+    /* Solo una lectura alta activa lluvia. */
+    if (rain_adc >= RAIN_WET_THRESHOLD)
+        rain_wet = 1U;
+    else if (rain_adc <= RAIN_DRY_THRESHOLD)
+        rain_wet = 0U;
+    /* Entre 900 y 1299 conserva el estado previo (histéresis). */
+}
+
+/* ------------------------- DHT11 PB13 ------------------------- */
+static uint8_t Wait_Pin_Level(volatile uint32_t *idr, uint32_t mask,
+                              uint8_t level, uint32_t timeout_us)
+{
+    uint32_t start = DWT_CYCCNT_REG;
+    uint32_t timeout_ticks = timeout_us * cycles_per_us;
+    while ((((*idr & mask) != 0UL) ? 1U : 0U) != level)
+    {
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > timeout_ticks) return 0U;
+    }
+    return 1U;
+}
+
+static uint8_t DHT11_Read(uint8_t *temperature, uint8_t *humidity)
+{
+    uint8_t data[5] = {0U,0U,0U,0U,0U};
+    uint32_t start;
+    uint32_t high_ticks;
+    uint8_t i;
+
+    ADDR_GPIOB_MODER->moder13 = 1; /* Salida */
+    ADDR_GPIOB_ODR->odr13 = 0;
+    Delay_ms(18UL);
+    ADDR_GPIOB_ODR->odr13 = 1;
+    Delay_us(30UL);
+    ADDR_GPIOB_MODER->moder13 = 0; /* Entrada */
+    ADDR_GPIOB_PUPDR->pupdr13 = 1;
+
+    if (!Wait_Pin_Level(&GPIOB_IDR_REG, DHT_MASK, 0U, 120UL)) return 0U;
+    if (!Wait_Pin_Level(&GPIOB_IDR_REG, DHT_MASK, 1U, 120UL)) return 0U;
+    if (!Wait_Pin_Level(&GPIOB_IDR_REG, DHT_MASK, 0U, 120UL)) return 0U;
+
+    for (i = 0U; i < 40U; i++)
+    {
+        if (!Wait_Pin_Level(&GPIOB_IDR_REG, DHT_MASK, 1U, 120UL)) return 0U;
+        start = DWT_CYCCNT_REG;
+        if (!Wait_Pin_Level(&GPIOB_IDR_REG, DHT_MASK, 0U, 120UL)) return 0U;
+        high_ticks = (uint32_t)(DWT_CYCCNT_REG - start);
+        data[i / 8U] <<= 1;
+        if (high_ticks > (40UL * cycles_per_us)) data[i / 8U] |= 1U;
+    }
+
+    if ((uint8_t)(data[0] + data[1] + data[2] + data[3]) != data[4]) return 0U;
+    *humidity = data[0];
+    *temperature = data[2];
+    return 1U;
+}
+
+/* ------------------------- PID VENTILADOR ------------------------- */
+static void PID_UpdateFan(float temp_c, float dt_s)
+{
+    float error = temp_c - FAN_SETPOINT_C; /* Calor sobre consigna => más ventilación */
+    float derivative = 0.0f;
+    float output;
+
+    if (dt_s <= 0.0f) dt_s = 2.0f;
+    if (last_pid_temp_valid) derivative = (temp_c - last_pid_temp) / dt_s;
+    last_pid_temp = temp_c;
+    last_pid_temp_valid = 1U;
+
+    if (error <= 0.0f)
+    {
+        pid_integral = 0.0f;
+        Fan_SetDuty(0U);
+        return;
+    }
+
+    pid_integral += error * dt_s;
+    if (pid_integral > 500.0f) pid_integral = 500.0f;
+    if (pid_integral < 0.0f) pid_integral = 0.0f;
+
+    output = (PID_KP * error) + (PID_KI * pid_integral) + (PID_KD * derivative);
+    if (output < 0.0f) output = 0.0f;
+    if (output > (float)FAN_MAX_DUTY) output = (float)FAN_MAX_DUTY;
+
+    if (output > 0.0f && output < (float)FAN_MIN_START_DUTY)
+        output = (float)FAN_MIN_START_DUTY;
+
+    Fan_SetDuty((uint8_t)output);
+}
+
+/* ------------------------- I2C3 / LCD PCF8574 ------------------------- */
+static uint8_t I2C3_WaitBusFree(uint32_t timeout_us)
+{
+    uint32_t start = DWT_CYCCNT_REG;
+    uint32_t timeout_ticks = timeout_us * cycles_per_us;
+    while (((I2C3_CR1_REG & I2C_CR1_STOP) != 0UL) ||
+           ((I2C3_SR2_REG & I2C_SR2_BUSY) != 0UL))
+    {
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > timeout_ticks) return 0U;
+    }
+    return 1U;
+}
+
+static uint8_t I2C3_Stop(void)
+{
+    I2C3_CR1_REG |= I2C_CR1_STOP;
+    return I2C3_WaitBusFree(4000UL);
+}
+
+static uint8_t I2C3_Probe(uint8_t address7)
+{
+    uint32_t start;
+    if (!I2C3_WaitBusFree(4000UL)) return 0U;
+    I2C3_CR1_REG |= I2C_CR1_START;
+    start = DWT_CYCCNT_REG;
+    while ((I2C3_SR1_REG & I2C_SR1_SB) == 0UL)
+    {
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > 3000UL * cycles_per_us)
+        { (void)I2C3_Stop(); return 0U; }
+    }
+    I2C3_DR_REG = ((uint32_t)address7 << 1);
+    start = DWT_CYCCNT_REG;
+    while (1)
+    {
+        uint32_t sr1 = I2C3_SR1_REG;
+        if (sr1 & I2C_SR1_ADDR)
+        {
+            volatile uint32_t dummy = I2C3_SR1_REG;
+            dummy = I2C3_SR2_REG;
+            (void)dummy;
+            return I2C3_Stop();
+        }
+        if (sr1 & I2C_SR1_AF)
+        { I2C3_SR1_REG &= ~I2C_SR1_AF; (void)I2C3_Stop(); return 0U; }
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > 3000UL * cycles_per_us)
+        { (void)I2C3_Stop(); return 0U; }
+    }
+}
+
+static uint8_t I2C3_WritePCF(uint8_t address7, uint8_t value)
+{
+    uint32_t start;
+    if (!I2C3_WaitBusFree(4000UL)) return 0U;
+    I2C3_CR1_REG |= I2C_CR1_START;
+    start = DWT_CYCCNT_REG;
+    while ((I2C3_SR1_REG & I2C_SR1_SB) == 0UL)
+    {
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > 3000UL * cycles_per_us)
+        { (void)I2C3_Stop(); return 0U; }
+    }
+    I2C3_DR_REG = ((uint32_t)address7 << 1);
+    start = DWT_CYCCNT_REG;
+    while ((I2C3_SR1_REG & I2C_SR1_ADDR) == 0UL)
+    {
+        uint32_t sr1 = I2C3_SR1_REG;
+        if (sr1 & I2C_SR1_AF)
+        { I2C3_SR1_REG &= ~I2C_SR1_AF; (void)I2C3_Stop(); return 0U; }
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > 3000UL * cycles_per_us)
+        { (void)I2C3_Stop(); return 0U; }
+    }
+    {
+        volatile uint32_t dummy = I2C3_SR1_REG;
+        dummy = I2C3_SR2_REG;
+        (void)dummy;
+    }
+    start = DWT_CYCCNT_REG;
+    while ((I2C3_SR1_REG & I2C_SR1_TXE) == 0UL)
+    {
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > 3000UL * cycles_per_us)
+        { (void)I2C3_Stop(); return 0U; }
+    }
+    I2C3_DR_REG = value;
+    start = DWT_CYCCNT_REG;
+    while ((I2C3_SR1_REG & I2C_SR1_BTF) == 0UL)
+    {
+        uint32_t sr1 = I2C3_SR1_REG;
+        if (sr1 & I2C_SR1_AF)
+        { I2C3_SR1_REG &= ~I2C_SR1_AF; (void)I2C3_Stop(); return 0U; }
+        if ((uint32_t)(DWT_CYCCNT_REG - start) > 4000UL * cycles_per_us)
+        { (void)I2C3_Stop(); return 0U; }
+    }
+    return I2C3_Stop();
+}
+
+static void I2C3_Init(void)
+{
+    ADDR_RCC_AHB1ENR->gpioa_en = 1;
+    ADDR_RCC_AHB1ENR->gpioc_en = 1;
+    ADDR_RCC_APB1ENR->i2c3en = 1;
+    RCC_APB1RSTR_REG |= (1UL << 23);
+    Delay_us(5UL);
+    RCC_APB1RSTR_REG &= ~(1UL << 23);
+
+    ADDR_GPIOA_MODER->moder8 = 2;
+    ADDR_GPIOC_MODER->moder9 = 2;
+    GPIOA_OTYPER_REG |= (1UL << 8);
+    GPIOC_OTYPER_REG |= (1UL << 9);
+    GPIOA_OSPEEDR_REG = (GPIOA_OSPEEDR_REG & ~(3UL << 16)) | (2UL << 16);
+    GPIOC_OSPEEDR_REG = (GPIOC_OSPEEDR_REG & ~(3UL << 18)) | (2UL << 18);
+    ADDR_GPIOA_PUPDR->pupdr8 = 0;
+    ADDR_GPIOC_PUPDR->pupdr9 = 0;
+    ADDR_GPIOA_AFRH->AFRH8 = 4;
+    ADDR_GPIOC_AFRH->AFRH9 = 4;
+
+    I2C3_CR1_REG = 0UL;
+    I2C3_CR2_REG = 16UL;       /* APB1 = 16 MHz */
+    I2C3_CCR_REG = 160UL;      /* 50 kHz standard mode */
+    I2C3_TRISE_REG = 17UL;
+    I2C3_CR1_REG = I2C_CR1_PE;
+    Delay_ms(2UL);
+}
+
+static uint8_t LCD_FindAddress(void)
+{
+    uint8_t address;
+    for (address = 0x20U; address <= 0x27U; address++)
+        if (I2C3_Probe(address)) { lcd_address = address; return 1U; }
+    for (address = 0x38U; address <= 0x3FU; address++)
+        if (I2C3_Probe(address)) { lcd_address = address; return 1U; }
+    return 0U;
+}
+
+static void LCD_ExpanderWrite(uint8_t value)
+{
+    if (!I2C3_WritePCF(lcd_address, (uint8_t)(value | PCF_BACKLIGHT)))
+        lcd_write_error = 1U;
+}
+
+static void LCD_PulseEnable(uint8_t value)
+{
+    LCD_ExpanderWrite((uint8_t)(value | PCF_EN));
+    Delay_us(2UL);
+    LCD_ExpanderWrite((uint8_t)(value & (uint8_t)~PCF_EN));
+    Delay_us(60UL);
+}
+
+static void LCD_Write4Bits(uint8_t nibble, uint8_t rs)
+{
+    uint8_t value = (uint8_t)((nibble & 0x0FU) << 4);
+    if (rs != 0U) value |= PCF_RS;
+    LCD_PulseEnable(value);
+}
+
+static void LCD_Send(uint8_t value, uint8_t rs)
+{
+    LCD_Write4Bits((uint8_t)(value >> 4), rs);
+    LCD_Write4Bits((uint8_t)(value & 0x0FU), rs);
+}
+
+static void LCD_Command(uint8_t command)
+{
+    LCD_Send(command, 0U);
+    if (command == 0x01U || command == 0x02U) Delay_ms(3UL);
+    else Delay_us(60UL);
+}
+
+static void LCD_Data(uint8_t data)
+{
+    LCD_Send(data, 1U);
+    Delay_us(60UL);
+}
+
+static void LCD_Init(void)
+{
+    Delay_ms(60UL);
+    LCD_Write4Bits(0x03U, 0U);
+    Delay_ms(6UL);
+    LCD_Write4Bits(0x03U, 0U);
+    Delay_us(200UL);
+    LCD_Write4Bits(0x03U, 0U);
+    Delay_us(200UL);
+    LCD_Write4Bits(0x02U, 0U);
+    LCD_Command(0x28U);
+    LCD_Command(0x0CU);
+    LCD_Command(0x06U);
+    LCD_Command(0x01U);
+}
+
+/* Escribe SOLO el tramo comprobado de la pantalla:
+   fila superior: 8 celdas; fila inferior: 9 celdas. */
+static void LCD_WriteVisible(uint8_t row, const char *text)
+{
+    uint8_t count = (row == 0U) ? 8U : 9U;
+    uint8_t i = 0U;
+    const char *p = text;
+    LCD_Command((row == 0U) ? 0x80U : 0xC0U);
+    while (i < count)
+    {
+        char c = ' ';
+        if (*p != '\0') c = *p++;
+        LCD_Data((uint8_t)c);
+        i++;
+    }
+}
+
+static void LCD_InitAndShow(void)
+{
+    LCD_Init();
+    LCD_WriteVisible(0U, "VENTEC20");
+    LCD_WriteVisible(1U, "LISTO");
+    Delay_ms(700UL);
+}
+
+/* ------------------------- LCD / UART DE ESTADO ------------------------- */
+static void LCD_UpdatePage(uint8_t page)
+{
+    char line0[9];
+    char line1[10];
+    uint8_t i;
+    for (i = 0U; i < 8U; i++) line0[i] = ' ';
+    line0[8] = '\0';
+    for (i = 0U; i < 9U; i++) line1[i] = ' ';
+    line1[9] = '\0';
+
+    if (page == 0U)
+    {
+        if (dht_valid)
+        {
+            /* TEMP:21C ocupa exactamente 8 caracteres (temperatura entera). */
+            line0[0]='T'; line0[1]='E'; line0[2]='M'; line0[3]='P'; line0[4]=':';
+            line0[5]=(char)('0' + ((temperature_c / 10U) % 10U));
+            line0[6]=(char)('0' + (temperature_c % 10U));
+            line0[7]='C';
+            line1[0]='H'; line1[1]='U'; line1[2]='M'; line1[3]=':';
+            line1[4]=(char)('0' + ((humidity_pct / 100U) % 10U));
+            line1[5]=(char)('0' + ((humidity_pct / 10U) % 10U));
+            line1[6]=(char)('0' + (humidity_pct % 10U));
+            line1[7]='%';
+            if (humidity_pct < 100U) line1[4]=' ';
+        }
+        else
+        {
+            const char a[] = "TEMP:ERR";
+            const char b[] = "DHT:ERR";
+            for (i=0U;i<8U;i++) line0[i]=a[i];
+            for (i=0U;i<7U;i++) line1[i]=b[i];
+        }
+    }
+    else if (page == 1U)
+    {
+        const char *state = !rain_valid ? "RAIN:ERR" : (rain_wet ? "RAIN:WET" : "RAIN:DRY");
+        for (i=0U;i<8U;i++) line0[i]=state[i];
+        line1[0]='A'; line1[1]='D'; line1[2]='C'; line1[3]=':';
+        line1[4]=(char)('0' + ((rain_adc / 1000U) % 10U));
+        line1[5]=(char)('0' + ((rain_adc / 100U) % 10U));
+        line1[6]=(char)('0' + ((rain_adc / 10U) % 10U));
+        line1[7]=(char)('0' + (rain_adc % 10U));
+    }
+    else if (page == 2U)
+    {
+        const char *a = PB12_Active() ? "PB12:ON" : "PB12:OFF";
+        const char *b = PE6_Active() ? "PE6:ON" : "PE6:OFF";
+        for (i=0U;i<8U && a[i]!='\0';i++) line0[i]=a[i];
+        for (i=0U;i<9U && b[i]!='\0';i++) line1[i]=b[i];
+    }
+    else
+    {
+        const char *w = safety_fault ? "W:FAULT " :
+                        (window_position == WINDOW_CLOSED) ? "W:CLOSED" :
+                        (window_position == WINDOW_OPEN) ? "W:OPEN  " :
+                        (motor_direction == MOTOR_OPEN) ? "W:OPENNG" :
+                        (motor_direction == MOTOR_CLOSE) ? "W:CLOSNG" : "W:STOP  ";
+        uint8_t d = fan_duty;
+        for (i=0U;i<8U;i++) line0[i]=w[i];
+        line1[0]='F'; line1[1]='A'; line1[2]='N'; line1[3]=':';
+        line1[4]=(char)('0' + (d / 100U));
+        line1[5]=(char)('0' + ((d / 10U) % 10U));
+        line1[6]=(char)('0' + (d % 10U));
+        line1[7]='%';
+    }
+
+    if (lcd_found)
+    {
+        LCD_WriteVisible(0U, line0);
+        LCD_WriteVisible(1U, line1);
+    }
+}
+
+/* ------------------------- MAIN ------------------------- */
+int main(void)
+{
+    uint32_t now_cycles;
+    uint32_t last_pid_update_cycles = 0UL;
+    uint8_t dht_temp;
+    uint8_t dht_hum;
+    uint8_t close_limit;
+    uint8_t open_limit;
+    uint8_t open_button;
+    uint8_t close_button;
+    uint8_t both_buttons;
+
+    FPU_Enable();
+    Clock_Init_HSI16();
+    DWT_Init();
+    GPIO_Init();
+    UART2_Init();
+    ADC1_Init();
+    FanPWM_Init();
+    I2C3_Init();
+
+    Motor_Stop();
+    Fan_SetDuty(0U);
+
+    UART2_SendString("\r\nVENTEC 2.0 - SISTEMA INTEGRADO\r\n");
+    UART2_SendString("HSI=16MHz UART2=9600 I2C3=50kHz\r\n");
+    UART2_SendString("Motor L298N canal B; Fan PWM TIM1_CH1\r\n");
+    UART2_SendString("PB12=fin cierre (bloquea cerrar); PE6=fin apertura (bloquea abrir)\r\n");
+
+    lcd_found = LCD_FindAddress();
+    if (lcd_found)
+    {
+        UART2_SendString("LCD PCF8574=0x");
+        {
+            static const char hex[] = "0123456789ABCDEF";
+            UART2_SendChar(hex[(lcd_address >> 4) & 0x0FU]);
+            UART2_SendChar(hex[lcd_address & 0x0FU]);
+        }
+        UART2_SendString("\r\n");
+        LCD_InitAndShow();
+    }
+    else UART2_SendString("LCD NO DETECTADA\r\n");
+
+    /* Diagnostico de avance: se conserva en esta compilacion para confirmar cada etapa. */
+
+    /* Primera adquisición: el sistema inicia con objetivo de cierre seguro. */
+    dht_valid = DHT11_Read(&dht_temp, &dht_hum);
+    if (dht_valid)
+    {
+        temperature_c = dht_temp;
+        humidity_pct = dht_hum;
+        UpdateAutoTargetFromTemperature(temperature_c);
+        PID_UpdateFan((float)temperature_c, 2.0f);
+    }
+    rain_adc = FC37_ReadAverage();
+    FC37_UpdateClassification();
+
+    now_cycles = DWT_CYCCNT_REG;
+    last_dht_cycles = now_cycles;
+    last_adc_cycles = now_cycles;
+    last_lcd_cycles = now_cycles;
+    last_uart_cycles = now_cycles;
+    last_pid_update_cycles = now_cycles;
+
+    close_limit = PB12_Active();
+    open_limit = PE6_Active();
+    if (close_limit && open_limit)
+    {
+        Motor_Stop();
+        safety_fault = 1U;
+        window_position = WINDOW_FAULT;
+        UART2_SendString("FALLO: AMBOS FINALES ACTIVOS; RESET\r\n");
+    }
+    else if (close_limit)
+    {
+        window_position = WINDOW_CLOSED;
+        UART2_SendString("POSICION INICIAL: VENTANA CERRADA\r\n");
+    }
+    else if (open_limit)
+    {
+        window_position = WINDOW_OPEN;
+        UART2_SendString("POSICION INICIAL: VENTANA ABIERTA\r\n");
+    }
+    else
+    {
+        window_position = WINDOW_UNKNOWN;
+        UART2_SendString("POSICION INICIAL: ENTRE LIMITES / DESCONOCIDA\r\n");
+    }
+
+    while (1)
+    {
+        /* 1) Leer finales y botones antes de cualquier tarea lenta. */
+        close_limit = PB12_Active();
+        open_limit = PE6_Active();
+        open_button = PE2_Pressed();
+        close_button = PE4_Pressed();
+        both_buttons = (open_button && close_button) ? 1U : 0U;
+
+        if (endpoint_event == WINDOW_OPEN)
+        {
+            endpoint_event = WINDOW_UNKNOWN;
+            UART2_SendString("PE6 ACTIVO: LIMITE DE APERTURA; MOTOR DETENIDO\r\n");
+        }
+        else if (endpoint_event == WINDOW_CLOSED)
+        {
+            endpoint_event = WINDOW_UNKNOWN;
+            UART2_SendString("PB12 ACTIVO: LIMITE DE CIERRE; MOTOR DETENIDO\r\n");
+        }
+
+        /* 2) Los finales solo confirman posicion y bloquean avanzar hacia el tope. */
+        if (close_limit && open_limit)
+        {
+            if (!safety_fault)
+            {
+                Motor_Stop();
+                safety_fault = 1U;
+                window_position = WINDOW_FAULT;
+                UART2_SendString("FALLO: PB12 Y PE6 ACTIVOS; MOTOR STOP\r\n");
+            }
+        }
+        else if (!safety_fault)
+        {
+            /* Si el motor se aleja de un final que aun permanece pulsado, mostrar
+               MOVIENDO; el final solo describe posicion cuando el motor esta parado. */
+            if (motor_direction == MOTOR_OPEN) window_position = WINDOW_MOVING_OPEN;
+            else if (motor_direction == MOTOR_CLOSE) window_position = WINDOW_MOVING_CLOSE;
+            else if (close_limit) window_position = WINDOW_CLOSED;
+            else if (open_limit) window_position = WINDOW_OPEN;
+            else window_position = WINDOW_STOPPED;
+
+            if (motor_direction == MOTOR_OPEN && open_limit)
+            {
+                Motor_Stop();
+                window_position = WINDOW_OPEN;
+                UART2_SendString("FIN PE6: APERTURA COMPLETA; MOTOR STOP\r\n");
+            }
+            else if (motor_direction == MOTOR_CLOSE && close_limit)
+            {
+                Motor_Stop();
+                window_position = WINDOW_CLOSED;
+                UART2_SendString("FIN PB12: CIERRE COMPLETO; MOTOR STOP\r\n");
+            }
+        }
+
+        /* 3) Adquisición DHT cada 2 s. */
+        now_cycles = DWT_CYCCNT_REG;
+        if (CyclesElapsed(now_cycles, last_dht_cycles, DHT_PERIOD_MS))
+        {
+            uint32_t dt_cycles = (uint32_t)(now_cycles - last_pid_update_cycles);
+            last_dht_cycles = now_cycles;
+            last_pid_update_cycles = now_cycles;
+            if (DHT11_Read(&dht_temp, &dht_hum))
+            {
+                dht_valid = 1U;
+                temperature_c = dht_temp;
+                humidity_pct = dht_hum;
+
+                UpdateAutoTargetFromTemperature(temperature_c);
+                PID_UpdateFan((float)temperature_c, (float)dt_cycles / (cycles_per_us * 1000000.0f));
+            }
+            else
+            {
+                dht_valid = 0U;
+                /* Ante error DHT, conserva último duty y objetivo automático. */
+            }
+        }
+
+        /* 4) FC-37 promedio y clasificación cada 250 ms. */
+        now_cycles = DWT_CYCCNT_REG;
+        if (CyclesElapsed(now_cycles, last_adc_cycles, ADC_PERIOD_MS))
+        {
+            last_adc_cycles = now_cycles;
+            rain_adc = FC37_ReadAverage();
+            FC37_UpdateClassification();
+            /* Lluvia/ADC saturado se aplica como prioridad en el arbitraje.
+               ADC bajo (0..100 normalizado) permanece en SECO. */
+        }
+
+        /* Volver a leer los finales después de las tareas lentas; la decisión usa el estado más reciente. */
+        close_limit = PB12_Active();
+        open_limit = PE6_Active();
+
+        /* 5) Botones manuales: una orden mueve hasta el extremo, sin invertirlo.
+              Ambos simultaneos = paro enclavado y ventilador al 100%. */
+        if (both_buttons)
+        {
+            both_buttons_stop = 1U;
+            manual_override_active = 0U;
+            fan_forced_by_buttons = 1U;
+            Motor_Stop();
+            Fan_SetDuty(100U);
+        }
+        else
+        {
+            if (open_button && !close_button)
+            {
+                both_buttons_stop = 0U;
+                manual_override_active = 1U;
+                manual_override_direction = MOTOR_OPEN;
+            }
+            else if (close_button && !open_button)
+            {
+                both_buttons_stop = 0U;
+                manual_override_active = 1U;
+                manual_override_direction = MOTOR_CLOSE;
+            }
+            else if (both_buttons_stop)
+            {
+                Motor_Stop();
+            }
+
+            if (fan_forced_by_buttons && !both_buttons)
+            {
+                fan_forced_by_buttons = 0U;
+                if (dht_valid) PID_UpdateFan((float)temperature_c, 2.0f);
+                else Fan_SetDuty(0U);
+            }
+        }
+
+        /* 6) Arbitraje: lluvia tiene prioridad; finales solo bloquean el sentido
+              que empuja contra el extremo. Ningun final ordena invertir giro. */
+        if (safety_fault || both_buttons_stop || both_buttons)
+        {
+            Motor_Stop();
+        }
+        else
+        {
+            uint8_t desired;
+
+            if (rain_wet || !rain_valid)
+            {
+                desired = MOTOR_CLOSE;
+                manual_override_active = 0U; /* Lluvia cancela apertura manual. */
+            }
+            else if (manual_override_active)
+            {
+                desired = manual_override_direction;
+            }
+            else
+            {
+                desired = auto_target;
+            }
+
+            if (desired == MOTOR_STOP)
+            {
+                Motor_Stop();
+            }
+            else if (desired == MOTOR_OPEN && open_limit)
+            {
+                Motor_Stop();
+                window_position = WINDOW_OPEN;
+            }
+            else if (desired == MOTOR_CLOSE && close_limit)
+            {
+                Motor_Stop();
+                window_position = WINDOW_CLOSED;
+            }
+            else if (desired != motor_direction)
+            {
+                Motor_SetDirection(desired);
+                if (motor_direction == MOTOR_OPEN)
+                    UART2_SendString("VENTANA: ABRIENDO\r\n");
+                else if (motor_direction == MOTOR_CLOSE)
+                    UART2_SendString("VENTANA: CERRANDO\r\n");
+            }
+
+            /* El movimiento debe continuar hasta que el FC correspondiente confirme
+               el extremo. El timeout de 60 s es respaldo, no el criterio normal de paro. */
+            if (motor_direction != MOTOR_STOP &&
+                CyclesElapsed(DWT_CYCCNT_REG, motion_start_cycles, MOTOR_TIMEOUT_MS))
+            {
+                Motor_Stop();
+                safety_fault = 1U;
+                window_position = WINDOW_FAULT;
+                UART2_SendString("FALLO: TIMEOUT MOTOR 60s; revisar FC/mecanismo; RESET\r\n");
+            }
+        }
+
+        /* 7) LCD: una pagina cada 1.8 s, solo en celdas conocidas (8 + 9). */
+        now_cycles = DWT_CYCCNT_REG;
+        if (CyclesElapsed(now_cycles, last_lcd_cycles, LCD_PAGE_PERIOD_MS))
+        {
+            last_lcd_cycles = now_cycles;
+            if (lcd_found)
+            {
+                LCD_UpdatePage(lcd_page);
+                lcd_page = (uint8_t)((lcd_page + 1U) % 4U);
+                if (lcd_write_error)
+                {
+                    UART2_SendString("AVISO: ERROR DE ESCRITURA LCD I2C\r\n");
+                    lcd_write_error = 0U;
+                }
+            }
+        }
+
+        /* 8) Registro para PuTTY / adquisición en PC cada 2 s. */
+        now_cycles = DWT_CYCCNT_REG;
+        if (CyclesElapsed(now_cycles, last_uart_cycles, UART_REPORT_PERIOD_MS))
+        {
+            last_uart_cycles = now_cycles;
+            UART2_SendString("T=");
+            if (dht_valid) UART2_SendUInt(temperature_c); else UART2_SendString("ERR");
+            UART2_SendString("C H=");
+            if (dht_valid) UART2_SendUInt(humidity_pct); else UART2_SendString("ERR");
+            UART2_SendString("% ADC="); UART2_SendUInt(rain_adc);
+            UART2_SendString(rain_valid ? (rain_wet ? " WET" : " DRY") : " RAIN_ERR");
+            UART2_SendString(" PB12="); UART2_SendString(close_limit ? "ON" : "OFF");
+            UART2_SendString(" PE6="); UART2_SendString(open_limit ? "ON" : "OFF");
+            UART2_SendString(" POS=");
+            if (safety_fault) UART2_SendString("FAULT");
+            else if (motor_direction == MOTOR_OPEN) UART2_SendString("OPENING");
+            else if (motor_direction == MOTOR_CLOSE) UART2_SendString("CLOSING");
+            else if (close_limit) UART2_SendString("CLOSED");
+            else if (open_limit) UART2_SendString("OPEN");
+            else UART2_SendString("BETWEEN/STOP");
+            UART2_SendString(" DIR=");
+            if (motor_direction == MOTOR_OPEN) UART2_SendString("OPEN");
+            else if (motor_direction == MOTOR_CLOSE) UART2_SendString("CLOSE");
+            else UART2_SendString("STOP");
+            UART2_SendString(" FAN="); UART2_SendUInt(fan_duty);
+            UART2_SendString("%\r\n");
+        }
+
+        Delay_ms(BUTTON_POLL_MS);
+    }
+}
